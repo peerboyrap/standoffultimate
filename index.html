@@ -134,18 +134,18 @@ input[type=text],textarea,select{background:#0e131d;border:1px solid #2e3b52;col
       </div>
     </div>
 
-    <div id="p-mp" class="panel">
-      <div class="card" style="flex:1;display:flex;flex-direction:column;gap:10px">
-        <h3 style="color:#ff9d00">ХОСТ КОМНАТЫ (ДЛЯ 2-Х ДРУЗЕЙ)</h3>
-        <p style="font-size:12px;color:#aaa">1. Нажмите «Создать код для Друга 1» (и Друга 2), отправьте код другу. 2. Вставьте его ответный код ниже и нажмите «Подключить».</p>
+        <div id="p-mp" class="panel">
+      <div class="card" style="width:460px;display:flex;flex-direction:column;gap:14px">
+        <h3 style="color:#ff9d00">МУЛЬТИПЛЕЕР НА 3-Х ИГРОКОВ</h3>
+        <p style="font-size:13px;color:#aaa">Придумайте общее название комнаты (например: <b>bro777</b>). Один нажимает «Создать», а друзья вводят то же название и жмут «Войти».</p>
+        <input type="text" id="mp-room" value="bro777" placeholder="Название комнаты (на латинице)" style="font-size:16px;padding:10px">
         <div style="display:flex;gap:10px">
-          <div style="flex:1;display:flex;flex-direction:column;gap:6px">
-            <button class="btn-sm" onclick="mpHostCreate(0)">Создать код для Друга 1</button>
-            <textarea id="mp-h-out0" rows="3" placeholder="Код приглашения для Друга 1..."></textarea>
-            <textarea id="mp-h-in0" rows="3" placeholder="Вставьте ответный код от Друга 1..."></textarea>
-            <button class="btn-sm" onclick="mpHostAccept(0)">Подключить Друга 1</button>
-            <div id="mp-st0" style="font-size:12px;color:#8fa0b5">Слот 1: Пусто</div>
-          </div>
+          <button class="btn-sm" style="flex:1;padding:12px" onclick="mpHost()">1. Создать комнату (Хост)</button>
+          <button class="btn-sm" style="flex:1;padding:12px;background:#00aaff" onclick="mpJoin()">2. Войти в комнату (Друг)</button>
+        </div>
+        <div id="mp-log" style="background:#0b0f17;padding:12px;border-radius:6px;font-size:13px;color:#00ff66;min-height:70px">Статус: Ожидание...</div>
+      </div>
+    </div>
           <div style="flex:1;display:flex;flex-direction:column;gap:6px">
             <button class="btn-sm" onclick="mpHostCreate(1)">Создать код для Друга 2</button>
             <textarea id="mp-h-out1" rows="3" placeholder="Код приглашения для Друга 2..."></textarea>
@@ -332,42 +332,68 @@ function buyCase(idx){
 renderLobby();
 
 // P2P Мультиплеер (WebRTC без серверов, поддержка 3-х игроков)
-const peers={},mpSlots=[null,null];let clientPC=null,clientDC=null;
-const rtcCfg={iceServers:[{urls:'stun:https://google.com'}]};
-function setupDC(id,dc){
-  dc.onopen=()=>{
-    document.getElementById('h-mp-stat').innerText='Онлайн: Подключено игроков: '+(Object.keys(peers).length+1);
-    if(document.getElementById('mp-st'+id))document.getElementById('mp-st'+id).innerText='Слот '+(id+1)+': В СЕТИ!';
-    document.getElementById('mp-c-st').innerText='Статус: ПОДКЛЮЧЕНО К ХОСТУ!';
-  };
-  dc.onmessage=e=>{
-    const d=JSON.parse(e.data);
-    if(d.type==='sync'){peers[d.id]=d;if(mpSlots[0]&&mpSlots[0].dc&&mpSlots[0].dc.readyState==='open'&&id!==0)mpSlots[0].dc.send(e.data);if(mpSlots[1]&&mpSlots[1].dc&&mpSlots[1].dc.readyState==='open'&&id!==1)mpSlots[1].dc.send(e.data);}
-    if(d.type==='hit'&&d.target===state.nick){takeDamage(d.dmg,d.from);}
-  };
+// Простой мультиплеер по названию комнаты (PeerJS Cloud)
+const peers={},conns=[];let peer=null;
+function mpLog(msg){
+  document.getElementById('mp-log').innerText=msg;
+  document.getElementById('h-mp-stat').innerText=msg;
 }
-async function mpHostCreate(idx){
-  const pc=new RTCPeerConnection(rtcCfg),dc=pc.createDataChannel('g');
-  mpSlots[idx]={pc,dc};setupDC(idx,dc);
-  pc.onicecandidate=e=>{if(!e.candidate)document.getElementById('mp-h-out'+idx).value=btoa(unescape(encodeURIComponent(JSON.stringify(pc.localDescription))));};
-  await pc.setLocalDescription(await pc.createOffer());
+function loadPeerJS(cb){
+  if(window.Peer){cb();return;}
+  mpLog('Загрузка сетевого модуля...');
+  const s=document.createElement('script');
+  s.src='https://unpkg.com';
+  s.onload=cb;
+  s.onerror=()=>mpLog('Ошибка загрузки сети. Проверьте интернет.');
+  document.body.appendChild(s);
 }
-async function mpHostAccept(idx){
-  const raw=document.getElementById('mp-h-in'+idx).value.trim();if(!raw||!mpSlots[idx])return;
-  await mpSlots[idx].pc.setRemoteDescription(JSON.parse(decodeURIComponent(escape(atob(raw)))));
+function bindConn(conn,isHost){
+  conns.push(conn);
+  conn.on('open',()=>{
+    mpLog('В СЕТИ! Подключено игроков: '+(conns.length+1)+' из 3');
+  });
+  conn.on('data',d=>{
+    if(d.type==='sync'){
+      peers[d.id]=d;
+      if(isHost)conns.forEach(c=>{if(c!==conn&&c.open)c.send(d);});
+    }
+    if(d.type==='hit'){
+      if(d.target===state.nick)takeDamage(d.dmg,d.from);
+      else if(isHost)conns.forEach(c=>{if(c!==conn&&c.open)c.send(d);});
+    }
+  });
+  conn.on('close',()=>{
+    const idx=conns.indexOf(conn);if(idx>-1)conns.splice(idx,1);
+    mpLog('Игрок отключился. В сети: '+(conns.length+1));
+  });
 }
-async function mpClientJoin(){
-  const raw=document.getElementById('mp-c-in').value.trim();if(!raw)return;
-  clientPC=new RTCPeerConnection(rtcCfg);
-  clientPC.ondatachannel=e=>{clientDC=e.channel;setupDC(9,clientDC);};
-  clientPC.onicecandidate=e=>{if(!e.candidate)document.getElementById('mp-c-out').value=btoa(unescape(encodeURIComponent(JSON.stringify(clientPC.localDescription))));};
-  await clientPC.setRemoteDescription(JSON.parse(decodeURIComponent(escape(atob(raw)))));
-  await clientPC.setLocalDescription(await clientPC.createAnswer());
+function mpHost(){
+  const room='so2_room_'+document.getElementById('mp-room').value.trim().toLowerCase();
+  if(!room)return;
+  loadPeerJS(()=>{
+    if(peer)peer.destroy();
+    peer=new Peer(room);
+    peer.on('open',()=>mpLog('Комната создана! Ждём друзей по коду: '+document.getElementById('mp-room').value));
+    peer.on('connection',conn=>bindConn(conn,true));
+    peer.on('error',err=>mpLog('Ошибка комнаты (попробуйте другое название): '+err.type));
+  });
+}
+function mpJoin(){
+  const room='so2_room_'+document.getElementById('mp-room').value.trim().toLowerCase();
+  if(!room)return;
+  loadPeerJS(()=>{
+    if(peer)peer.destroy();
+    peer=new Peer();
+    peer.on('open',()=>{
+      mpLog('Подключаемся к комнате...');
+      const conn=peer.connect(room,{reliable:false});
+      bindConn(conn,false);
+    });
+    peer.on('error',err=>mpLog('Не удалось найти комнату: '+err.type));
+  });
 }
 function mpSend(obj){
-  const str=JSON.stringify(obj);
-  if(clientDC&&clientDC.readyState==='open')clientDC.send(str);
-  mpSlots.forEach(s=>{if(s&&s.dc&&s.dc.readyState==='open')s.dc.send(str);});
+  conns.forEach(c=>{if(c.open)c.send(obj);});
 }
 const canvas=document.getElementById('gl');
 const gl=canvas.getContext('webgl',{antialias:true,powerPreference:'high-performance'});

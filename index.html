@@ -312,60 +312,77 @@ function buyCase(idx){
 renderLobby();
 
 // Облачный мультиплеер MQTT over WSS (порт 443 — работает на GitHub Pages и у всех провайдеров)
-const peers={};let mqttClient=null,mqttTopic='';
+// Встроенный WSS-мультиплеер (без сторонних CDN, работает через порт 443/8884)
+const peers={};let ws=null,hb=null,roomCode='';
 function mpLog(msg){
   document.getElementById('mp-log').innerText=msg;
   document.getElementById('h-mp-stat').innerText=msg;
 }
-function loadMQTT(cb){
-  if(window.mqtt){cb();return;}
-  mpLog('Загрузка сетевого протокола...');
-  const s=document.createElement('script');
-  s.src='https://unpkg.com';
-  s.onload=cb;
-  s.onerror=()=>{
-    const s2=document.createElement('script');
-    s2.src='https://jsdelivr.net';
-    s2.onload=cb;
-    s2.onerror=()=>mpLog('Ошибка сети. Проверьте интернет.');
-    document.body.appendChild(s2);
+function mqttPack(type,topic,payload){
+  const enc=new TextEncoder(),tB=enc.encode(topic),pB=payload?enc.encode(payload):new Uint8Array(0);
+  if(type===1){
+    const id=enc.encode('so2_'+Math.random().toString(16).slice(2,8));
+    const rem=10+2+id.length,buf=new Uint8Array(2+rem);
+    buf[0]=0x10;buf[1]=rem;buf[2]=0;buf[3]=4;buf.set(enc.encode('MQTT'),4);buf[8]=4;buf[9]=2;buf[10]=0;buf[11]=60;
+    buf[12]=0;buf[13]=id.length;buf.set(id,14);return buf;
+  }
+  if(type===8){
+    const rem=2+2+tB.length+1,buf=new Uint8Array(2+rem);
+    buf[0]=0x82;buf[1]=rem;buf[2]=0;buf[3]=1;buf[4]=0;buf[5]=tB.length;buf.set(tB,6);buf[6+tB.length]=0;return buf;
+  }
+  const rem=2+tB.length+pB.length;
+  if(rem>127){
+    const buf=new Uint8Array(3+rem);buf[0]=0x30;buf[1]=(rem&0x7f)|0x80;buf[2]=rem>>7;
+    buf[3]=0;buf[4]=tB.length;buf.set(tB,5);buf.set(pB,5+tB.length);return buf;
+  }
+  const buf=new Uint8Array(2+rem);buf[0]=0x30;buf[1]=rem;buf[2]=0;buf[3]=tB.length;buf.set(tB,4);buf.set(pB,4+tB.length);return buf;
+}
+function tryBroker(urls,idx){
+  if(idx>=urls.length){mpLog('Не удалось подключиться. Попробуйте отключить VPN/AdBlock.');return;}
+  if(ws)try{ws.close();}catch(e){}
+  mpLog('Подключение к серверу '+(idx+1)+'...');
+  const sock=new WebSocket(urls[idx],'mqtt');sock.binaryType='arraybuffer';ws=sock;
+  const tm=setTimeout(()=>{if(sock.readyState!==1)tryBroker(urls,idx+1);},3500);
+  sock.onopen=()=>{
+    clearTimeout(tm);sock.send(mqttPack(1,'',''));
+    setTimeout(()=>{
+      if(sock.readyState!==1)return;
+      sock.send(mqttPack(8,'so2_by_3p/'+roomCode,''));
+      mpLog('В СЕТИ! Комната «'+roomCode+'» готова. Жмите «В БОЙ»!');
+      mpSend({type:'hello',nick:state.nick});
+    },250);
+    if(hb)clearInterval(hb);
+    hb=setInterval(()=>{if(sock.readyState===1)sock.send(new Uint8Array([0xc0,0x00]));},20000);
   };
-  document.body.appendChild(s);
+  sock.onmessage=e=>{
+    const txt=new TextDecoder().decode(e.data),s=txt.indexOf('{'),end=txt.lastIndexOf('}');
+    if(s===-1||end===-1)return;
+    try{
+      const d=JSON.parse(txt.slice(s,end+1));
+      if(d.id===state.nick||d.nick===state.nick)return;
+      if(d.type==='hello'){
+        peers[d.nick]=peers[d.nick]||{nick:d.nick,team:'CT',x:0,y:2,z:0,yaw:0};
+        mpLog('В СЕТИ! Игроков в комнате: '+(Object.keys(peers).length+1)+' ('+Object.keys(peers).join(', ')+')');
+        mpSend({type:'sync',id:state.nick,nick:state.nick,team:state.team,x:px,y:py,z:pz,yaw,step:0,k:state.kills,a:state.assists,d:state.deaths});
+      }
+      if(d.type==='sync'){
+        const isNew=!peers[d.id];peers[d.id]=d;
+        if(isNew)mpLog('В СЕТИ! Игроков в комнате: '+(Object.keys(peers).length+1)+' ('+Object.keys(peers).join(', ')+')');
+      }
+      if(d.type==='hit'&&d.target===state.nick)takeDamage(d.dmg,d.from);
+    }catch(err){}
+  };
+  sock.onerror=()=>clearTimeout(tm);
 }
 function mpConnect(){
-  const raw=document.getElementById('mp-room').value.trim().toLowerCase().replace(/[^a-z0-9]/g,'');
-  if(!raw)return;
-  mqttTopic='so2_4k_by_room/'+raw;
-  loadMQTT(()=>{
-    if(mqttClient)mqttClient.end(true);
-    mpLog('Подключение к облаку (комната: '+raw+')...');
-    mqttClient=mqtt.connect('wss://broker.emqx.io:8084/mqtt',{clientId:'so2_'+Math.random().toString(16).slice(2,10)});
-    mqttClient.on('connect',()=>{
-      mqttClient.subscribe(mqttTopic);
-      mpLog('В СЕТИ! Комната «'+raw+'» активна. Жмите «В БОЙ»!');
-      mpSend({type:'hello',nick:state.nick});
-    });
-    mqttClient.on('message',(t,msg)=>{
-      try{
-        const d=JSON.parse(msg.toString());
-        if(d.id===state.nick||d.nick===state.nick)return;
-        if(d.type==='hello'){
-          peers[d.nick]=peers[d.nick]||{nick:d.nick,team:'CT',x:0,y:2,z:0,yaw:0};
-          mpLog('В СЕТИ! Игроков в комнате: '+(Object.keys(peers).length+1)+' ('+Object.keys(peers).join(', ')+')');
-          mpSend({type:'sync',id:state.nick,nick:state.nick,team:state.team,x:px,y:py,z:pz,yaw,step:0,k:state.kills,a:state.assists,d:state.deaths});
-        }
-        if(d.type==='sync'){
-          const isNew=!peers[d.id];
-          peers[d.id]=d;
-          if(isNew)mpLog('В СЕТИ! Игроков в комнате: '+(Object.keys(peers).length+1)+' ('+Object.keys(peers).join(', ')+')');
-        }
-        if(d.type==='hit'&&d.target===state.nick)takeDamage(d.dmg,d.from);
-      }catch(e){}
-    });
-    mqttClient.on('error',e=>mpLog('Ошибка подключения: '+e.message));
-  });
+  roomCode=document.getElementById('mp-room').value.trim().toLowerCase().replace(/[^a-z0-9]/g,'');
+  if(!roomCode)return;
+  tryBroker(['wss://https://hivemq.com'],0);
 }
 function mpSend(obj){
+  if(ws&&ws.readyState===1)ws.send(mqttPack(3,'so2_by_3p/'+roomCode,JSON.stringify(obj)));
+}
+
   if(mqttClient&&mqttClient.connected)mqttClient.publish(mqttTopic,JSON.stringify(obj),{qos:0});
 }
 const canvas=document.getElementById('gl');
